@@ -262,7 +262,8 @@ window.__ModuleLoader__.load({
         busy.add(id);
         render();
         try {
-          await rpc('act', { id, action, ...fields });
+          const method = fields.recommend || fields.continueSession ? 'confirm' : 'act';
+          await rpc(method, { id, action, ...fields });
           if (signal.aborted) return;
           if (action === 'follow') {
             if (following === id) { input.value = ''; setFollow(null); }

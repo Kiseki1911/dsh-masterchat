@@ -1,6 +1,6 @@
 {
   "name": "dsh-masterchat",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "MasterChat · 无工作区聊天、后台派单与回报手牌",
   "private": true,
   "type": "module",

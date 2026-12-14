@@ -1,5 +1,5 @@
 // DSH 0.2.2 host manifest. Keep the wire layer independent of the app's bundled modules.
-const names = ['state', 'send', 'act']
+const names = ['state', 'send', 'act', 'confirm']
 const service = 'masterchat'
 function codec(name, parse) {
   return { mode:'strict', typeSymbol:'dsh-masterchat#'+name, create:()=>({parse}) }
@@ -19,6 +19,9 @@ function request(method, v) {
   }
   if (method!=='state' && !/^[a-zA-Z0-9_-]{8,100}$/.test(v.id||'')) throw Error('无效任务编号')
   if ((method==='send'||v.action==='follow') && !v.text?.trim()) throw Error('消息不能为空')
+  if (method==='confirm' && (!['choose','create'].includes(v.action) ||
+      (v.recommend!==true && v.continueSession!==true) ||
+      (v.recommend===true)!==(v.level!==undefined))) throw Error('确认选项无效')
   if (method==='act' && !['choose','create','dismiss','follow'].includes(v.action)) throw Error('无效操作')
   return v
 }

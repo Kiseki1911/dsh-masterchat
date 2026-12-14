@@ -1,4 +1,4 @@
-# MasterChat 0.1.1 · DSH Desktop 0.2.2-rc 系列试用版
+# MasterChat 0.1.2 · DSH Desktop 0.2.2-rc 系列试用版
 
 MasterChat 提供不绑定工作区的全局聊天、后台派单和右下角回报手牌。
 

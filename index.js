@@ -40,9 +40,9 @@ export function apply(ctx) {
   // Match the Cordis 4 Service tracker so the gateway's invocation remains request-scoped.
   const service={ctx,[Symbol.for('cordis.tracker')]:{associate:'masterchat',property:'ctx'}}
   service.typertRemote=Object.freeze({service,serviceKey:'masterchat',namespace:'masterchat'})
-  for(const name of ['state','send','act']) service[name]=async function(request){
+  for(const name of ['state','send','act','confirm']) service[name]=async function(request){
     if(this.ctx.invocation?.peer?.principal?.kind!=='owner') throw Error('仅限本机所有者。')
-    return core[name](request)
+    return core[name==='confirm'?'act':name](request)
   }
   ctx.provide('masterchat',service)
 }
