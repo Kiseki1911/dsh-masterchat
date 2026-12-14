@@ -46,7 +46,7 @@ window.__ModuleLoader__.load({
       const panel = $('panel'), launch = $('launch'), list = $('list'), deck = $('deck');
       const input = $('input'), search = $('search'), send = $('send');
       const outbox = new Map(), rows = new Map(), busy = new Set(), drafts = new Map();
-      let rev, jobs = [], workspaces = [], models = [];
+      let rev, jobs = [], workspaces = [], models = [], modelLabels = {};
       let history = false, following = null, syncing = false, requested = false;
       let noticeTimer, drag, handKey;
       (document.body || document.documentElement).append(host);
@@ -72,6 +72,7 @@ window.__ModuleLoader__.load({
             jobs = (state.jobs ?? jobs).slice().sort((a, b) => a.created - b.created);
             workspaces = state.workspaces ?? workspaces;
             models = state.models ?? models;
+            modelLabels = state.modelLabels ?? {};
             for (const job of jobs) outbox.delete(job.id);
             if (following && !jobs.some(j => j.id === following && j.sessionId)) setFollow(null);
             render();
@@ -230,7 +231,10 @@ window.__ModuleLoader__.load({
             const selectedModel = lastOptions === undefined ? job.model || '' : model.value;
             workspace.length = model.length = 1;
             for (const w of workspaces) workspace.add(new Option((w.title || w.id) + ' · ' + w.path, w.id));
-            for (const name of new Set([...models, job.model].filter(Boolean))) model.add(new Option(name, name));
+            for (const id of models) {
+              const label = modelLabels[id];
+              model.add(new Option(label ? label + ' · ' + id : id, id));
+            }
             workspace.value = previous;
             model.value = selectedModel;
             if (workspace.selectedIndex < 0) workspace.selectedIndex = 0;
@@ -297,7 +301,7 @@ window.__ModuleLoader__.load({
         const visible = [...jobs, ...outbox.values()].filter(j => history
           ? !query || [j.title, j.text, j.reply, j.workspace, labels[j.status]].join(' ').toLowerCase().includes(query)
           : !j.dismissed);
-        const optionKey = JSON.stringify([workspaces, models]);
+        const optionKey = JSON.stringify([workspaces, models, modelLabels]);
         const retained = new Set([...jobs, ...outbox.values()].map(j => j.id));
         for (const id of rows.keys()) if (!retained.has(id)) rows.delete(id);
         // Keep focused selects and partially typed paths mounted across polls.

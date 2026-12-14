@@ -12,24 +12,34 @@ function defaults(ctx) {
   return { provider, model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }) }
 }
 
-// Split returned routes at the FIRST slash: model IDs can themselves contain slashes.
-export async function models(ctx) {
-  let timer
-  try {
-    const { provider, model } = defaults(ctx)
-    // DSH listModels has no signal parameter; do not block the caller on discovery.
-    const entries = await Promise.race([
-      ctx.llm.listModels(provider),
-      new Promise(resolve => { timer = setTimeout(() => resolve([]), 10000) }),
-    ])
-    const ids = new Set(entries.filter(m => validId(m?.id) && (m.provider === undefined || m.provider === provider)).map(m => m.id))
-    const ordered = ids.delete(model) ? [model, ...ids] : [...ids]
-    return ordered.map(id => provider + '/' + id)
-  } catch {
-    return []
-  } finally {
-    clearTimeout(timer)
+// The picker includes every installed provider. Failures are isolated per adapter.
+export async function catalog(ctx) {
+  let current, registered
+  try { current = defaults(ctx) } catch {}
+  try { registered = await ctx.llm.listProviders?.() } catch {}
+  const providers = new Set(current ? [current.provider] : [])
+  for (const p of registered ?? []) {
+    if (validId(p?.id) && !p.id.includes('/')) providers.add(p.id)
   }
+  const groups = await Promise.all([...providers].map(async provider => {
+    let timer
+    try {
+      const entries = await Promise.race([
+        ctx.llm.listModels(provider),
+        new Promise(resolve => { timer = setTimeout(() => resolve([]), 10000) }),
+      ])
+      return entries.filter(m => validId(m?.id) && (m.provider === undefined || m.provider === provider))
+        .map(m => [provider + '/' + m.id, typeof m.name === 'string' ? m.name.trim().slice(0, 120) : ''])
+    } catch { return [] } finally { clearTimeout(timer) }
+  }))
+  const labels = Object.fromEntries(groups.flat())
+  const ids = new Set(Object.keys(labels))
+  const preferred = current && current.provider + '/' + current.model
+  return { models: ids.delete(preferred) ? [preferred, ...ids] : [...ids], labels }
+}
+
+export async function models(ctx) {
+  return (await catalog(ctx)).models
 }
 
 const system = [
@@ -152,7 +162,14 @@ export async function route(ctx, { text, history = [], workspaces = [], models: 
     })
     const catalog = available === undefined ? await Promise.race([models(ctx), aborted]) : available
     const prefix = selection.provider + '/'
+    // Keep automatic dispatch on the default provider. Cross-provider requests
+    // must pass through the same explicit confirmation as the manual picker.
     const routes = catalog.filter(m => typeof m === 'string' && m.startsWith(prefix) && validId(m.slice(prefix.length)))
+    const deepseek = catalog.filter(m => typeof m === 'string' && /^(?:deepseek(?:-account)?\/|[^/]+\/deepseek[-/])/i.test(m))
+    if (/(?:用|使用|切换到|切到|指定|让|交给|换成|改用|via|use)\s*(?:模型\s*)?(?:deepseek|深度求索)/i.test(text) && !deepseek.some(m => routes.includes(m))) {
+      return { ...choose(deepseek.length ? '请确认工作区和 DeepSeek 模型再启动。' : '未找到 DeepSeek 模型，请检查 DSH 账号或手动选择。'),
+        ...(deepseek.length === 1 ? { model: deepseek[0] } : {}) }
+    }
     if (!routes.includes(defaultModel)) return unavailable()
     const spaces = workspaces.filter(w => validId(w?.id)).map(w => ({ id: w.id, title: label(w.title) }))
     const input = { text, workspaces: spaces, models: routes, defaultModel, previous: previousTask(text, history, spaces, routes) }

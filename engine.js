@@ -18,11 +18,12 @@ export function engine(ctx, router, store) {
   const abort = new AbortController()
   const partial = new Map()
   const signal = abort.signal
-  let rev=randomUUID(), catalog='', available=[], refreshed=0, refresh
+  let rev=randomUUID(), catalog='', available=[], modelLabels={}, refreshed=0, refresh
   const workspaces=()=>ctx.workspaceRegistry.list().map(({id,title,path})=>({id,title:title||basename(path),path}))
   async function models() {
     if (Date.now()-refreshed<30000) return available
-    if (!refresh) refresh=Promise.resolve().then(()=>router.models(ctx)).catch(()=>[]).then(list=>{
+    if (!refresh) refresh=Promise.resolve().then(()=>router.catalog(ctx)).catch(()=>({models:[],labels:{}})).then(({models:list,labels})=>{
+      modelLabels=labels
       available=list; refreshed=Date.now(); refresh=null; return list
     })
     return refresh
@@ -47,9 +48,9 @@ export function engine(ctx, router, store) {
   }
   async function state(request) {
     const list=await models(), spaces=workspaces()
-    const key=JSON.stringify([spaces,list])
+    const key=JSON.stringify([spaces,list,modelLabels])
     if(key!==catalog){catalog=key;rev=randomUUID()}
-    return request.rev===rev ? {rev} : {rev,workspaces:spaces,models:list,jobs:JSON.parse(JSON.stringify(jobs))}
+    return request.rev===rev ? {rev} : {rev,workspaces:spaces,models:list,modelLabels,jobs:JSON.parse(JSON.stringify(jobs))}
   }
   async function prompt(job,text) {
     signal.throwIfAborted()
@@ -92,7 +93,7 @@ export function engine(ctx, router, store) {
     const title=clip(plan.title||job.text,36), reply=clip(plan.reply)
     if(plan.action==='chat') return update(job,{status:'chat',title,reply})
     const space=spaces.find(w=>w.id===plan.workspaceId)
-    const model=list.includes(plan.model)?plan.model:list[0]
+    const model=list.includes(plan.model)?plan.model:undefined
     Object.assign(job,{title,team:plan.team===true,model})
     if(plan.action!=='dispatch'||!space||!model||ctx.workspaceRegistry.get(space.id)?.path!==space.path){
       return update(job,{status:'choose',reply:reply||'要在哪个工作区执行？也可以注册新工作区。'})
@@ -137,7 +138,7 @@ export function engine(ctx, router, store) {
       }
       if(!id||!ctx.workspaceRegistry.get(id)) throw Error('请选择已有工作区。')
       job.team=req.team??job.team
-      job.model=req.model||job.model||list[0]
+      job.model=req.model||undefined
       void dispatch(job,id).catch(e=>fail(job,e))
     } catch(e){update(job,{status:'choose',reply:clip(e.message,300)});throw e}
     return ok
