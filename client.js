@@ -610,7 +610,7 @@ window.__ModuleLoader__.load({
           --ink: #1c3041; --muted: #647687; --paper: #fff; --base: #f5f8fb; --line: #dce5eb;
           --brand: #146c6c; --wash: #d9f3ed; --blue: #3862ac; --amber: #985512; --red: #b94148;
           --shade: 0 16px 54px #102e4726, 0 2px 8px #132f4610;
-          --bottom: 74px; --edge: 18px; color: var(--ink); -webkit-app-region: no-drag;
+          --bottom: 74px; --edge: 18px; color: var(--ink);
         }
         :host(.has-cards) { --bottom: 108px }
         @media (prefers-color-scheme: dark) {
@@ -622,7 +622,7 @@ window.__ModuleLoader__.load({
         }
         *, *::before, *::after { box-sizing: border-box }
         [hidden] { display: none !important }
-        #panel, #launch, .card { position: absolute; pointer-events: auto }
+        #panel, #launch, .card { position: absolute; pointer-events: auto; -webkit-app-region: no-drag }
         button, input, textarea, select { font: inherit; color: inherit; min-width: 0; border: 0 }
         button {
           padding: 5px 10px; white-space: nowrap; border-radius: 9px; cursor: pointer;
