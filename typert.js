@@ -11,9 +11,10 @@ function object(v) {
 function request(method, v) {
   object(v)
   const allowed = method==='state' ? ['rev'] : method==='send' ? ['id','text'] :
-    ['id','action','workspaceId','path','team','model','text']
+    ['id','action','workspaceId','path','team','model','text','recommend','level','continueSession']
   for (const [k,value] of Object.entries(v)) {
-    if (!allowed.includes(k) || (k==='team' ? typeof value!=='boolean' :
+    if (!allowed.includes(k) || (k==='level' ? !Number.isInteger(value)||value<1||value>5 :
+        ['team','recommend','continueSession'].includes(k) ? typeof value!=='boolean' :
         typeof value!=='string' || value.length>(k==='text'?12000:1024))) throw Error('参数无效：'+k)
   }
   if (method!=='state' && !/^[a-zA-Z0-9_-]{8,100}$/.test(v.id||'')) throw Error('无效任务编号')

@@ -1,3 +1,4 @@
+import {matchSession,recommendModel} from './policy.js'
 import {randomUUID} from 'node:crypto'
 import {stat} from 'node:fs/promises'
 import {basename,isAbsolute,parse,resolve} from 'node:path'
@@ -30,6 +31,7 @@ export function engine(ctx, router, store) {
   }
   function update(job,patch) {
     if(signal.aborted) return
+    if(patch.status) delete job.planReminder
     Object.assign(job,patch,{updated:Date.now()})
     rev=randomUUID()
     // Never evict active or unread cards to make room for a new job.
@@ -59,10 +61,10 @@ export function engine(ctx, router, store) {
     const result=await ctx.sessionController.prompt({sessionId:job.sessionId,requestId:randomUUID(),mode:'queue',content:[{type:'text',text}]},signal)
     if(!result?.accepted) throw Error('DSH 未确认接收，请查看原会话。')
   }
-  async function dispatch(job,id,context) {
+  async function dispatch(job,id,context,resume=false) {
     const space=ctx.workspaceRegistry.get(id)
     if (!space) throw Error('找不到这个工作区，请重新选择。')
-    update(job,{workspaceId:id,workspace:space.title||basename(space.path),status:'starting',dismissed:false,reply:'正在创建独立会话…'})
+    update(job,{workspaceId:id,workspace:space.title||basename(space.path),status:'starting',dismissed:false,reply:resume?'正在检查可接续会话…':'正在创建独立会话…'})
     let selection
     if(job.model){
       const at=job.model.indexOf('/')
@@ -71,6 +73,31 @@ export function engine(ctx, router, store) {
       await ctx.llm.resolveCallConfig(selection)
     }
     signal.throwIfAborted()
+    const currentSpace=()=>{
+      const current=ctx.workspaceRegistry.get(id)
+      if(!current||current.path!==space.path) throw Error('工作区已改变，请重新确认。')
+      return current
+    }
+    if(resume){
+      const match=()=>matchSession({text:job.text,workspaceId:id,sessionIds:currentSpace().sessionIds,jobs})
+      const {sessionId,reason}=match()
+      if(sessionId){
+        let agent
+        try { agent=(await ctx.sessionController.resolveAgent(sessionId))?.agent }
+        catch { /* Missing or archived sessions are not reusable. */ }
+        signal.throwIfAborted()
+        // Recheck after resolution. Bind synchronously before any other confirmation can claim it.
+        const previous=jobs.findLast(j=>j.sessionId===sessionId)
+        if(agent?.status==='idle' && (!selection||typeof agent.model?.select==='function') &&
+           previous && !previous.externalTurn && !!previous.team===!!job.team && match().sessionId===sessionId){
+          if(selection) agent.model.select(selection)
+          update(job,{sessionId,sessionReason:'已接续：'+reason})
+          return prompt(job,userMessage(job,context)) // Never retry after uncertain admission.
+        }
+      }
+      update(job,{sessionReason:'新建会话：'+(sessionId?'原会话已变化、忙碌或不兼容':reason)})
+    }
+    currentSpace()
     const {sessionId}=await ctx.sessionController.create({workspaceId:id})
     signal.throwIfAborted()
     update(job,{sessionId})
@@ -119,7 +146,7 @@ export function engine(ctx, router, store) {
       const ws=ctx.workspaceRegistry.get(job.workspaceId)
       if(!ws?.sessionIds.includes(job.sessionId)) throw Error('会话不在原工作区，请先查看。')
       if(jobs.some(j=>j.sessionId===job.sessionId&&active.includes(j.status))) throw Error('该会话已经在处理任务。')
-      const next={...job,id:randomUUID(),text:req.text.trim(),created:Date.now(),title:clip(req.text,36)}
+      const next={...job,externalTurn:false,modelReason:undefined,sessionReason:undefined,id:randomUUID(),text:req.text.trim(),created:Date.now(),title:clip(req.text,36)}
       jobs.push(next); update(job,{dismissed:true})
       void prompt(next,next.text).catch(e=>fail(next,e)); return ok
     }
@@ -128,6 +155,8 @@ export function engine(ctx, router, store) {
     try {
       const list=await models()
       if(req.model&&!list.includes(req.model)) throw Error('模型已不可用，请重新选择。')
+      const recommendation=req.recommend===true ? recommendModel({text:job.text,models:list,level:req.level,fallback:req.model}) : null
+      if(recommendation && !recommendation.model) throw Error(recommendation.reason+'。可关闭推荐后手选。')
       let id=req.workspaceId
       if(req.action==='create'){
         const path=req.path?.trim()
@@ -138,8 +167,9 @@ export function engine(ctx, router, store) {
       }
       if(!id||!ctx.workspaceRegistry.get(id)) throw Error('请选择已有工作区。')
       job.team=req.team??job.team
-      job.model=req.model||undefined
-      void dispatch(job,id).catch(e=>fail(job,e))
+      job.model=recommendation?.model||req.model||undefined
+      job.modelReason=recommendation?.reason
+      void dispatch(job,id,undefined,req.continueSession===true).catch(e=>fail(job,e))
     } catch(e){update(job,{status:'choose',reply:clip(e.message,300)});throw e}
     return ok
   }
@@ -147,6 +177,7 @@ export function engine(ctx, router, store) {
     const job=jobs.findLast(j=>j.sessionId===session.id)
     if(!job||signal.aborted) return
     if(type==='turn/start'){
+      if(!active.includes(job.status)) job.externalTurn=true
       partial.delete(job.id)
       update(job,{status:'running',dismissed:false,reply:'工作区正在处理…'})
     }
@@ -164,7 +195,7 @@ export function engine(ctx, router, store) {
     const text=partial.get(job.id); partial.delete(job.id)
     if(reason!=='completed') return update(job,{dismissed:false,status:'error',reply:'本轮未正常完成：'+clip(data.reason?.error?.message||reason,300)})
     if(job.team && text && /等待.{0,8}(批准|审批|确认)|请.{0,6}(批准|审批|确认)|待审批|awaiting approval/i.test(text)) {
-      return update(job,{dismissed:false,status:'attention',reply:text})
+      return update(job,{dismissed:false,status:'attention',planReminder:true,reply:text})
     }
     update(job,{dismissed:false,status:'result',reply:text||'本轮已结束，未收到文字回报。请打开会话核实。'})
   }

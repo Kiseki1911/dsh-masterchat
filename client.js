@@ -4,6 +4,25 @@ window.__ModuleLoader__.load({
   factory() {
     'use strict';
 
+    // A captain's turn can end while the scheduler is still working.
+    function teamCards(rows, teams) {
+      const latest = new Map(rows.filter(j => j.sessionId).map(j => [j.sessionId, j]));
+      return rows.map(j => {
+        if (!j.team || !j.sessionId || latest.get(j.sessionId) !== j || !['running','result','attention'].includes(j.status)) return j;
+        const live = teams.filter(t => t.captainSessionId === j.sessionId);
+        if (!live.length) return j;
+        const pending = live.some(t => t.phase === 'staged' || t.halted || t.escalated);
+        if (pending) return { ...j, status: 'attention' };
+        // Only a plan reminder can be superseded by the live approval state.
+        if (j.status === 'attention' && !j.planReminder) return j;
+        const busy = live.some(t => !t.tasks?.length || t.tasks.some(task => !['completed','failed','cancelled'].includes(task.status)) ||
+          t.members?.some(m => m.status === 'working' || ['working','running'].includes(m.activity)));
+        if (busy) return { ...j, status: 'running' };
+        if (live.some(t => t.tasks.some(task => task.status !== 'completed'))) return { ...j, status: 'attention' };
+        return j;
+      });
+    }
+
     const labels = {
       routing: '分派中', chat: '对话', choose: '选工作区', starting: '启动中',
       running: '进行中', attention: '待处理', result: '有回报', error: '异常',
@@ -20,6 +39,111 @@ window.__ModuleLoader__.load({
       if (className) node.className = className;
       if (text != null) node.textContent = text;
       return node;
+    }
+
+    // Only create known elements. Code spans and fences bypass Markdown parsing.
+    const codeSpan = /(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)/g;
+    function inline(parent, text) {
+      let target = parent, strong, offset = 0;
+      function prose(value) {
+        const parts = value.split('**');
+        target.append(parts[0]);
+        for (const part of parts.slice(1)) {
+          if (strong) {
+            parent.append(strong);
+            strong = null;
+            target = parent;
+          } else target = strong = el('strong');
+          target.append(part);
+        }
+      }
+      for (const match of text.matchAll(codeSpan)) {
+        prose(text.slice(offset, match.index));
+        target.append(el('code', '', match[2]));
+        offset = match.index + match[0].length;
+      }
+      prose(text.slice(offset));
+      if (strong) parent.append('**', ...strong.childNodes);
+    }
+
+    function cells(line) {
+      const parts = [''];
+      let offset = 0;
+      function split(value) {
+        const [first, ...rest] = value.split(/(?<!\\)\|/);
+        parts[parts.length - 1] += first;
+        parts.push(...rest);
+      }
+      for (const match of line.matchAll(codeSpan)) {
+        split(line.slice(offset, match.index));
+        parts[parts.length - 1] += match[0];
+        offset = match.index + match[0].length;
+      }
+      split(line.slice(offset));
+      if (!parts[0]?.trim()) parts.shift();
+      if (!parts.at(-1)?.trim()) parts.pop();
+      return parts.map(part => part.trim());
+    }
+
+    function renderReply(reply, body) {
+      const fragment = document.createDocumentFragment();
+      const lines = body.split(/\r?\n/);
+      let list, paragraph;
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        const bullet = line.match(/^\s*(?:[-*+]|(\d+)[.)])\s+(.+)$/);
+        if (bullet) {
+          const tag = bullet[1] ? 'ol' : 'ul';
+          if (list?.localName !== tag) {
+            list = el(tag);
+            if (bullet[1]) list.start = Number(bullet[1]);
+            fragment.append(list);
+          }
+          const item = el('li');
+          inline(item, bullet[2]);
+          list.append(item);
+          paragraph = null;
+          continue;
+        }
+        list = null;
+        const fence = line.match(/^ {0,3}(`{3,}|~{3,})/);
+        const divider = lines[i + 1];
+        if (fence) {
+          const start = ++i, marker = fence[1];
+          while (i < lines.length) {
+            const close = lines[i].trim();
+            if (close.startsWith(marker) && !close.split(marker[0]).join('')) break;
+            i++;
+          }
+          const pre = el('pre');
+          pre.append(el('code', '', lines.slice(start, i).join('\n')));
+          fragment.append(pre);
+        } else if (line.includes('|') && divider?.includes('|') && /-/.test(divider) &&
+                   cells(divider).every(cell => /^:?-+:?$/.test(cell)) && cells(line).length === cells(divider).length) {
+          const scroll = el('div', 'table-scroll'), table = el('table');
+          function row(section, source, tag) {
+            const tr = section.insertRow();
+            for (const value of cells(source)) {
+              const cell = el(tag);
+              inline(cell, value);
+              tr.append(cell);
+            }
+          }
+          row(table.createTHead(), line, 'th');
+          const rows = table.createTBody();
+          i++;
+          while (lines[i + 1]?.includes('|') && !/^\s*(`{3,}|~{3,})/.test(lines[i + 1])) row(rows, lines[++i], 'td');
+          scroll.append(table);
+          fragment.append(scroll);
+        } else if (line.trim()) {
+          if (!paragraph) fragment.append(paragraph = el('p'));
+          else paragraph.append('\n');
+          inline(paragraph, line);
+          continue;
+        }
+        paragraph = null;
+      }
+      reply.replaceChildren(fragment);
     }
 
     function button(text, onClick, className, title) {
@@ -47,6 +171,7 @@ window.__ModuleLoader__.load({
       const input = $('input'), search = $('search'), send = $('send');
       const outbox = new Map(), rows = new Map(), busy = new Set(), drafts = new Map();
       let rev, jobs = [], workspaces = [], models = [], modelLabels = {};
+      let rawJobs = [], teams = [];
       let history = false, following = null, syncing = false, requested = false;
       let noticeTimer, drag, handKey;
       (document.body || document.documentElement).append(host);
@@ -68,11 +193,28 @@ window.__ModuleLoader__.load({
           const state = await rpc('state', rev === undefined ? {} : { rev });
           if (signal.aborted) return;
           if (typeof state?.rev !== 'string') throw new Error('状态响应缺少版本号');
-          if (state.rev !== rev) {
-            jobs = (state.jobs ?? jobs).slice().sort((a, b) => a.created - b.created);
+          // Team changes do not increment the MasterChat revision. One same-origin
+          // snapshot per poll, not one request per card. Keep last good data on timeout.
+          const rows = state.jobs ?? rawJobs;
+          if (rows.some(j => j.team && j.sessionId && !j.dismissed)) {
+            try {
+              const response = await fetch('/plugins/dsh-agent-teams/state?summary=1', {
+                cache: 'no-store', signal: AbortSignal.any([signal, AbortSignal.timeout(1500)])
+              });
+              if (response.ok) {
+                const body = await response.json();
+                if (Array.isArray(body?.teams) && body.teams.every(t => typeof t?.captainSessionId === 'string')) teams = body.teams;
+              }
+            } catch { /* Optional plugin or temporary network failure. */ }
+          }
+          if (signal.aborted) return;
+          if (state.jobs) rawJobs = rows.slice().sort((a, b) => a.created - b.created);
+          const next = teamCards(rawJobs, teams);
+          if (state.rev !== rev || next.some((j, i) => j.status !== jobs[i]?.status)) {
+            jobs = next;
             workspaces = state.workspaces ?? workspaces;
             models = state.models ?? models;
-            modelLabels = state.modelLabels ?? {};
+            modelLabels = state.modelLabels ?? modelLabels;
             for (const job of jobs) outbox.delete(job.id);
             if (following && !jobs.some(j => j.id === following && j.sessionId)) setFollow(null);
             render();
@@ -205,25 +347,55 @@ window.__ModuleLoader__.load({
         teamLabel.append(team, '团队协作');
         const options = el('div', 'row');
         options.append(model, teamLabel);
+        const switches = el('div', 'row');
+        function addSwitch(text) {
+          const label = el('label'), input = el('input');
+          input.type = 'checkbox';
+          input.setAttribute('role', 'switch');
+          label.append(input, text);
+          switches.append(label);
+          return input;
+        }
+        const recommend = addSwitch('推荐模型'), resume = addSwitch('接续会话');
+        const preference = el('div'), level = el('input'), caption = el('output');
+        const scale = el('div', 'row');
+        scale.append(el('small', '', '效率'), caption, el('small', '', '性能'));
+        Object.assign(level, { type: 'range', min: '1', max: '5', step: '1', value: '3' });
+        level.setAttribute('aria-label', '推荐模型档位');
+        level.oninput = () => {
+          const name = ['效率优先', '偏效率', '均衡', '偏性能', '性能优先'][level.valueAsNumber - 1];
+          caption.textContent = level.value + ' / 5 · ' + name;
+          level.setAttribute('aria-valuetext', caption.textContent);
+        };
+        level.oninput();
+        preference.append(scale, level, el('small', '', '按需求、输出速度、Token 单价和跑分推荐；数据不足时保留兼容的手选模型，或提示重新选择。'));
+        const resumeNote = el('small', '', '确认后优先接续同工作区、同需求的空闲会话。');
         const controls = el('div', 'row');
         const confirm = button('', () => {
           if (confirm.disabled) return;
           const settings = { team: team.checked };
           if (model.value) settings.model = model.value;
+          if (recommend.checked) {
+            settings.recommend = true;
+            settings.level = level.valueAsNumber;
+          }
+          if (resume.checked) settings.continueSession = true;
           if (path.hidden) void act(job.id, 'choose', { ...settings, workspaceId: workspace.value });
           else void act(job.id, 'create', { ...settings, path: path.value.trim() });
         }, 'primary');
         controls.append(toggle, confirm);
-        box.append(workspace, path, location, options, note, controls);
+        box.append(workspace, path, location, options, note, switches, preference, resumeNote, controls);
         function validate() {
           const selected = workspaces.find(w => w.id === workspace.value);
           location.textContent = path.hidden ? selected?.path || '' : '仅注册已有目录，不会创建文件夹。';
           location.hidden = !location.textContent;
           note.hidden = !team.checked;
+          preference.hidden = !recommend.checked;
+          resumeNote.hidden = !resume.checked;
           confirm.textContent = path.hidden ? '确认启动' : '注册并启动';
           confirm.disabled = busy.has(job.id) || (path.hidden ? !selected : !path.value.trim());
         }
-        workspace.onchange = path.oninput = team.onchange = validate;
+        workspace.onchange = path.oninput = team.onchange = recommend.onchange = resume.onchange = validate;
         let lastOptions;
         function refresh(key) {
           if (key !== lastOptions) {
@@ -241,7 +413,7 @@ window.__ModuleLoader__.load({
             if (model.selectedIndex < 0) model.selectedIndex = 0;
             lastOptions = key;
           }
-          for (const node of [workspace, path, toggle, model, team]) node.disabled = busy.has(job.id);
+          for (const node of [workspace, path, toggle, model, team, recommend, resume, level]) node.disabled = busy.has(job.id);
           validate();
         }
         return { box, refresh };
@@ -257,9 +429,10 @@ window.__ModuleLoader__.load({
         const status = el('strong'), details = el('span'), stamp = el('time');
         meta.append(status, details, stamp);
         const reply = el('div', 'reply'), actions = el('div', 'actions');
-        answer.append(meta, reply, actions);
+        const decision = el('small');
+        answer.append(meta, decision, reply, actions);
         node.append(question, answer);
-        let choice, lastActions;
+        let choice, lastActions, lastBody;
         function update(j, optionKey) {
           node.dataset.status = j.status;
           if (question.textContent !== j.text) question.textContent = j.text;
@@ -270,8 +443,13 @@ window.__ModuleLoader__.load({
           const body = j.reply || (j.status === 'attention' ? '请打开原会话查看并处理。' : '');
           if (j.status === 'result') status.title = '收到会话回报，不代表任务已完成。';
           else status.removeAttribute('title');
-          if (reply.textContent !== body) reply.textContent = body;
+          if (lastBody !== body) {
+            renderReply(reply, body);
+            lastBody = body;
+          }
           reply.hidden = !body;
+          decision.textContent = [j.modelReason, j.sessionReason].filter(Boolean).join(' · ');
+          decision.hidden = !decision.textContent;
           if (j.status === 'choose') {
             if (!choice) { choice = chooser(j); actions.before(choice.box); }
             choice.refresh(optionKey);
@@ -427,7 +605,7 @@ window.__ModuleLoader__.load({
       <style>
         :host {
           all: initial; position: fixed; inset: 0; z-index: 2147483000; pointer-events: none;
-          font: 13px/1.6 system-ui, 'Microsoft YaHei', sans-serif; color-scheme: light;
+          font: 13px/1.6 var(--dsw-font-family, system-ui, 'Microsoft YaHei', sans-serif); color-scheme: light;
           --ink: #1c3041; --muted: #647687; --paper: #fff; --base: #f5f8fb; --line: #dce5eb;
           --brand: #146c6c; --wash: #d9f3ed; --blue: #3862ac; --amber: #985512; --red: #b94148;
           --shade: 0 16px 54px #102e4726, 0 2px 8px #132f4610;
@@ -456,7 +634,7 @@ window.__ModuleLoader__.load({
         button.link { color: var(--brand); background: transparent }
         button.primary { color: white; background: #136f6e; padding-inline: 16px }
         button.primary:not(:disabled):hover { color: white; background: #0c8281 }
-        input:not([type=checkbox]), select {
+        input:not([type=checkbox]):not([type=range]), select {
           border: 1px solid var(--line); background: var(--paper); padding: 7px 8px; border-radius: 9px;
         }
         select { text-overflow: ellipsis; cursor: pointer }
@@ -495,7 +673,22 @@ window.__ModuleLoader__.load({
         [data-status=starting], [data-status=running], [data-status=routing] { --tone: var(--blue) }
         [data-status=attention], [data-status=choose] { --tone: var(--amber) }
         [data-status=error], [data-status=failed] { --tone: var(--red) }
-        .question, .reply { white-space: pre-wrap; line-height: 1.72 }
+        .question, .reply { font-size: 14px; line-height: 1.7 }
+        .question, .reply p, .reply li { white-space: pre-wrap }
+        .reply { color: var(--dsw-alias-label-primary, var(--ink)); background: var(--dsw-alias-bg-layer-1, var(--paper)) }
+        .reply > * { margin: 0 }
+        .reply > * + * { margin-top: .65em }
+        .reply strong, .reply th { font-weight: 650 }
+        .reply ul, .reply ol { padding-inline-start: 1.6em }
+        .reply li + li { margin-top: .2em }
+        .reply code { font: .91em/1.55 ui-monospace, Consolas, monospace }
+        .reply pre, .reply :not(pre) > code, .reply th { background: color-mix(in srgb, currentColor 7%, transparent) }
+        .reply :not(pre) > code { padding: .1em .3em; border-radius: 4px }
+        .reply pre { padding: 10px; white-space: pre }
+        .reply pre, .table-scroll { overflow-x: auto; border: 1px solid var(--line); border-radius: 8px }
+        .reply table { border-collapse: collapse; width: 100%; font-size: 13px; text-align: left }
+        .reply th, .reply td { min-width: 5em; padding: 5px 8px; vertical-align: top }
+        .reply td { border-top: 1px solid var(--line) }
         .question { justify-self: end; max-width: 88%; background: var(--wash); border-radius: 16px 16px 3px 16px; padding: 8px 13px }
         .answer { min-width: 0; padding: 11px 12px; background: var(--paper); border-radius: 3px 15px 15px; border: 1px solid var(--line) }
         .meta { font-size: 11px; color: var(--muted) }
@@ -508,6 +701,9 @@ window.__ModuleLoader__.load({
         .actions:empty { display: none }
         .dismiss { color: var(--muted); margin-left: auto }
         .choice { margin-top: 10px; display: flex; flex-direction: column; gap: 8px }
+        .choice .row { flex-wrap: wrap }
+        .choice input[type=range] { width: 100%; margin: 4px 0; accent-color: var(--brand); cursor: pointer }
+        .choice output { color: var(--brand); font-size: 12px }
         .choice .row select { flex: 1 }
         label { gap: 0; flex: none; cursor: pointer; font-size: 12px }
         footer { background: var(--paper); border: 1px solid var(--line); border-radius: 15px; margin: 10px 12px 12px; padding: 10px; flex: none }
